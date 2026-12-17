@@ -1,0 +1,4 @@
+*.log
+*.part
+node_modules/
+node_modules.orig/
