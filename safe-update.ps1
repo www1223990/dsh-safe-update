@@ -266,30 +266,65 @@ function Get-Sha512Base64 {
     return [Convert]::ToBase64String($bytes)
 }
 
+function Get-FeedScalar {
+    param([string]$Text, [string]$Key)
+    $lines = $Text -split "\r?\n"
+    $pattern = '^{0}:\s*(.*?)\s*$' -f [regex]::Escape($Key)
+    for ($i = 0; $i -lt $lines.Length; $i++) {
+        if ($lines[$i] -match $pattern) {
+            $raw = [string]$Matches[1]
+            # Electron-builder feeds use YAML folded block scalars for long
+            # values, e.g. "path: >-" followed by an indented URL line.
+            if ($raw -match '^[>|][+-]?\d*$') {
+                $parts = New-Object System.Collections.Generic.List[string]
+                $j = $i + 1
+                while ($j -lt $lines.Length) {
+                    $line = $lines[$j]
+                    if ($line -match '^\s+\S') {
+                        $parts.Add($line.Trim())
+                        $j++
+                        continue
+                    }
+                    if ($line -match '^\s*$') { $j++; continue }
+                    break
+                }
+                return (($parts -join '') -replace '\s+', '')
+            }
+            return $raw.Trim().Trim('"').Trim("'")
+        }
+    }
+    return $null
+}
+
 function Get-FeedInfo {
     param([string]$Url)
     $web = New-Object System.Net.WebClient
     $web.Encoding = [System.Text.Encoding]::UTF8
-    try { $web.Headers['User-Agent'] = 'dsh-safe-update/1.0' } catch {}
+    try { $web.Headers['User-Agent'] = 'dsh-safe-update/1.1' } catch {}
     $yaml = $web.DownloadString($Url)
-    $mVersion = [regex]::Match($yaml, '(?m)^version:\s*(\S+)')
-    $mPath = [regex]::Match($yaml, '(?m)^path:\s*(\S+)')
-    $mSha = [regex]::Match($yaml, '(?m)^sha512:\s*(\S+)')
-    $mSize = [regex]::Match($yaml, '(?m)^\s*size:\s*(\d+)')
-    if (-not $mVersion.Success -or -not $mPath.Success -or -not $mSha.Success) {
+    $version = Get-FeedScalar -Text $yaml -Key 'version'
+    $installerUrl = Get-FeedScalar -Text $yaml -Key 'path'
+    $sha512 = Get-FeedScalar -Text $yaml -Key 'sha512'
+    if ([string]::IsNullOrWhiteSpace($version) -or [string]::IsNullOrWhiteSpace($installerUrl) -or [string]::IsNullOrWhiteSpace($sha512)) {
         throw 'Could not parse the update feed.'
     }
-    $installerUrl = $mPath.Groups[1].Value.Trim()
     if ($installerUrl -notmatch '^https?://') {
         $base = $Url.Substring(0, $Url.LastIndexOf('/') + 1)
         $installerUrl = $base + $installerUrl.TrimStart('/')
     }
+    if ($installerUrl -notmatch '^https?://\S+$') {
+        throw "Could not resolve a valid installer URL from the update feed (got '$installerUrl')."
+    }
+    if ($sha512 -notmatch '^[A-Za-z0-9+/=]+$') {
+        throw 'The update feed SHA-512 value is not valid base64.'
+    }
+    $mSize = [regex]::Match($yaml, '(?m)^\s*size:\s*(\d+)')
     $size = 0
     if ($mSize.Success) { $size = [int64]$mSize.Groups[1].Value }
     return [pscustomobject]@{
-        Version = $mVersion.Groups[1].Value.Trim()
+        Version = $version.Trim()
         Url = $installerUrl
-        Sha512 = $mSha.Groups[1].Value.Trim()
+        Sha512 = $sha512.Trim()
         Size = $size
     }
 }
@@ -409,6 +444,8 @@ try {
         exit 0
     }
     if ($CheckOnly) {
+        Write-Log "Installer URL: $($feed.Url)"
+        Write-Log "Installer SHA-512: $($feed.Sha512)"
         Write-Log 'CheckOnly: update is available, but nothing was downloaded or installed.'
         exit 0
     }
